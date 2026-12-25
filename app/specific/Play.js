@@ -11,6 +11,7 @@ var Play_CanLowLatency = true;
 var Play_PanelHideID = null;
 var Play_quality = 'source';
 var Play_qualityPlaying = Play_quality;
+var Play_qualityBeforeHighFps = null;
 var Play_isFullScreen = true;
 var Play_ChatPositionsBF;
 var Play_ChatEnableBF;
@@ -1301,8 +1302,13 @@ function Play_onPlayer() {
                 window.clearInterval(Play_streamCheckId);
                 Play_streamCheckId = window.setInterval(Play_PlayerCheck, Play_PlayerCheckInterval);
             },
-            function () {
+            function (error) {
                 //errorCallback
+                if (error && error.name === PlayHls_HighFrameRateError) {
+                    Play_HighFrameRate();
+                    return;
+                }
+
                 console.log('Play_avplay.prepareAsync Live NOK:', 'date: ' + new Date());
                 console.log('Play_avplay.prepareAsync Live NOK:', 'counter: ' + Play_onPlayerCounter);
 
@@ -1321,6 +1327,17 @@ function Play_onPlayer() {
             }
         );
     } else Play_loadChat();
+}
+
+//The TV can't decode this quality (120 fps source), use the next one only while on this stream
+function Play_HighFrameRate() {
+    if (Play_qualityIndex < Play_getQualitiesCount() - 1) {
+        if (!Play_qualityBeforeHighFps) Play_qualityBeforeHighFps = Play_qualityPlaying;
+        Play_DropOneQuality();
+    } else {
+        PlayHls_AllowHighFrameRate = true;
+        Play_onPlayer();
+    }
 }
 
 function Play_loadChat() {
@@ -1568,8 +1585,13 @@ function Play_ClearPlayer() {
     Play_HideWarningDialog();
     if (!Play_EndDialogEnter) Play_HideEndDialog();
     Play_IncrementView = '';
+    PlayHls_AllowHighFrameRate = false;
 
-    if (Play_qualities[0] && Play_qualityIndex === Play_getQualitiesCount() - 1) {
+    if (Play_qualityBeforeHighFps) {
+        Play_quality = Play_qualityBeforeHighFps;
+        Play_qualityPlaying = Play_quality;
+        Play_qualityBeforeHighFps = null;
+    } else if (Play_qualities[0] && Play_qualityIndex === Play_getQualitiesCount() - 1) {
         if (Play_qualities[0].hasOwnProperty('id')) {
             Play_quality = Play_qualities[0].id;
             Play_qualityPlaying = Play_quality;
@@ -2713,6 +2735,7 @@ function Play_MakeControls() {
         enterKey: function (PlayVodClip) {
             if (PlayVodClip === 1) {
                 Play_hidePanel();
+                Play_qualityBeforeHighFps = null;
                 Play_quality = Play_qualities[Play_qualityIndex].id;
                 Play_qualityPlaying = Play_quality;
                 Play_playingUrl = Play_qualities[Play_qualityIndex].url;

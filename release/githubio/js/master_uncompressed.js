@@ -7908,6 +7908,7 @@
     var Play_PanelHideID = null;
     var Play_quality = 'source';
     var Play_qualityPlaying = Play_quality;
+    var Play_qualityBeforeHighFps = null;
     var Play_isFullScreen = true;
     var Play_ChatPositionsBF;
     var Play_ChatEnableBF;
@@ -9198,8 +9199,13 @@
                     window.clearInterval(Play_streamCheckId);
                     Play_streamCheckId = window.setInterval(Play_PlayerCheck, Play_PlayerCheckInterval);
                 },
-                function() {
+                function(error) {
                     //errorCallback
+                    if (error && error.name === PlayHls_HighFrameRateError) {
+                        Play_HighFrameRate();
+                        return;
+                    }
+
                     console.log('Play_avplay.prepareAsync Live NOK:', 'date: ' + new Date());
                     console.log('Play_avplay.prepareAsync Live NOK:', 'counter: ' + Play_onPlayerCounter);
 
@@ -9218,6 +9224,17 @@
                 }
             );
         } else Play_loadChat();
+    }
+
+    //The TV can't decode this quality (120 fps source), use the next one only while on this stream
+    function Play_HighFrameRate() {
+        if (Play_qualityIndex < Play_getQualitiesCount() - 1) {
+            if (!Play_qualityBeforeHighFps) Play_qualityBeforeHighFps = Play_qualityPlaying;
+            Play_DropOneQuality();
+        } else {
+            PlayHls_AllowHighFrameRate = true;
+            Play_onPlayer();
+        }
     }
 
     function Play_loadChat() {
@@ -9465,8 +9482,13 @@
         Play_HideWarningDialog();
         if (!Play_EndDialogEnter) Play_HideEndDialog();
         Play_IncrementView = '';
+        PlayHls_AllowHighFrameRate = false;
 
-        if (Play_qualities[0] && Play_qualityIndex === Play_getQualitiesCount() - 1) {
+        if (Play_qualityBeforeHighFps) {
+            Play_quality = Play_qualityBeforeHighFps;
+            Play_qualityPlaying = Play_quality;
+            Play_qualityBeforeHighFps = null;
+        } else if (Play_qualities[0] && Play_qualityIndex === Play_getQualitiesCount() - 1) {
             if (Play_qualities[0].hasOwnProperty('id')) {
                 Play_quality = Play_qualities[0].id;
                 Play_qualityPlaying = Play_quality;
@@ -10610,6 +10632,7 @@
             enterKey: function(PlayVodClip) {
                 if (PlayVodClip === 1) {
                     Play_hidePanel();
+                    Play_qualityBeforeHighFps = null;
                     Play_quality = Play_qualities[Play_qualityIndex].id;
                     Play_qualityPlaying = Play_quality;
                     Play_playingUrl = Play_qualities[Play_qualityIndex].url;
@@ -12245,12 +12268,20 @@
      * Play_avplay. On prepareAsync it fetches the playlist; fMP4 streams are played by hls.js in a <video>
      * element (MSE), everything else (TS live streams, mp4 clips) keeps using AVPlay exactly as before.
      * hls.js is loaded on demand from the same folder as master.js (release/githubio/js/hls.min.js).
+     *
+     * Some channels send a 1080p 120 fps source that Twitch's playlist labels as 60 fps. The TV can't decode
+     * it (black screen, no AVPlay error), so for TS streams the frame rate is measured from the newest segment
+     * and prepareAsync fails with PlayHls_HighFrameRateError, which makes the app use the next lower quality.
      */
 
     var PlayHls_LibUrlFallback = 'https://shotsel.github.io/smarttv-twitch/release/githubio/js/hls.min.js';
     var PlayHls_LibState = 0; // 0 not loaded, 1 loading, 2 loaded, 3 failed
     var PlayHls_LibCallbacks = [];
     var PlayHls_Backend = null;
+    var PlayHls_HighFrameRateError = 'PLAYER_ERROR_HIGH_FRAME_RATE';
+    var PlayHls_MaxFps = 75; // above 60 to tolerate jitter
+    var PlayHls_ProbeBytes = 400 * 1024;
+    var PlayHls_AllowHighFrameRate = false; // true when there is no lower quality to fall back to
 
     function PlayHls_Log(text) {
         console.log('PlayHls: ' + text);
@@ -12340,32 +12371,118 @@
         return null;
     }
 
-    // callback(true) when the stream should be played by hls.js (fMP4 segments)
-    function PlayHls_IsFmp4Stream(url, callback) {
+    function PlayHls_LastSegment(media, baseUrl) {
+        var lines = media.split('\n');
+        for (var i = lines.length - 1; i >= 0; i--) {
+            var line = lines[i].trim();
+            if (line && line.charAt(0) !== '#') return PlayHls_ResolveUrl(baseUrl, line);
+        }
+        return null;
+    }
+
+    // Frame rate from the video PTS of (part of) a TS segment, data is a binary string, 0 when unknown
+    function PlayHls_TsFps(data) {
+        var min = Infinity,
+            max = -Infinity,
+            frames = 0;
+
+        function at(i) {
+            return data.charCodeAt(i) & 255;
+        }
+
+        for (var i = 0; i + 188 <= data.length; i += 188) {
+            if (at(i) !== 0x47) return 0;
+            var control = at(i + 3) & 0x30;
+            if (!(at(i + 1) & 0x40) || !(control & 0x10)) continue;
+
+            var p = i + 4 + (control & 0x20 ? 1 + at(i + 4) : 0);
+            if (p + 14 > i + 188 || at(p) || at(p + 1) || at(p + 2) !== 1 || (at(p + 3) & 0xf0) !== 0xe0 || !(at(p + 7) & 0x80)) continue;
+
+            var pts =
+                (at(p + 9) & 0x0e) * 536870912 + at(p + 10) * 4194304 + (at(p + 11) & 0xfe) * 16384 + at(p + 12) * 128 + (at(p + 13) >> 1);
+            frames++;
+            if (pts < min) min = pts;
+            if (pts > max) max = pts;
+        }
+
+        return frames > 9 && max > min ? ((frames - 1) * 90000) / (max - min) : 0;
+    }
+
+    // callback(fps) of a TS media playlist, 0 when unknown. Only the start of the segment is downloaded
+    function PlayHls_ProbeFps(media, baseUrl, callback) {
+        var segment = PlayHls_LastSegment(media, baseUrl),
+            finished = false,
+            xmlHttp;
+
+        function done() {
+            if (finished) return;
+            finished = true;
+            var fps = 0;
+            try {
+                fps = PlayHls_TsFps(xmlHttp.responseText || '');
+            } catch (e) {
+                PlayHls_Log('fps probe ' + e);
+            }
+            xmlHttp.abort();
+            PlayHls_Log('TS source fps ' + fps.toFixed(1));
+            callback(fps);
+        }
+
+        if (!segment) {
+            callback(0);
+            return;
+        }
+
+        xmlHttp = new XMLHttpRequest();
+        xmlHttp.open('GET', segment, true);
+        xmlHttp.overrideMimeType('text/plain; charset=x-user-defined');
+        xmlHttp.timeout = 3000;
+        xmlHttp.onprogress = function(event) {
+            if (event.loaded >= PlayHls_ProbeBytes) done();
+        };
+        xmlHttp.onload = done;
+        xmlHttp.onerror = done;
+        xmlHttp.ontimeout = done;
+        xmlHttp.send(null);
+    }
+
+    // callback(isFmp4, fps): isFmp4 true when the stream should be played by hls.js (fMP4 segments),
+    // fps is only measured for TS streams, 0 when unknown
+    function PlayHls_CheckStream(url, callback) {
+        function checkMedia(media, mediaUrl) {
+            if (media.indexOf('#EXT-X-MAP') !== -1) callback(true, 0);
+            else {
+                PlayHls_ProbeFps(media, mediaUrl, function(fps) {
+                    callback(false, fps);
+                });
+            }
+        }
+
         if (!url || url.indexOf('.m3u8') === -1 || !PlayHls_CanUseMse()) {
-            callback(false);
+            callback(false, 0);
             return;
         }
 
         PlayHls_Get(url, function(text) {
             if (!text) {
-                callback(false);
+                callback(false, 0);
                 return;
             }
 
             if (text.indexOf('#EXT-X-STREAM-INF') !== -1) {
                 var variant = PlayHls_FirstVariant(text, url);
                 if (!variant) {
-                    callback(false);
+                    callback(false, 0);
                     return;
                 }
                 PlayHls_Get(variant, function(media) {
-                    callback(!!media && media.indexOf('#EXT-X-MAP') !== -1);
+                    if (media) checkMedia(media, variant);
+                    else callback(false, 0);
                 });
                 return;
             }
 
-            callback(text.indexOf('#EXT-X-MAP') !== -1);
+            checkMedia(text, url);
         });
     }
 
@@ -12688,8 +12805,17 @@
                 var url = pendingUrl,
                     myToken = ++token;
 
-                PlayHls_IsFmp4Stream(url, function(isFmp4) {
+                PlayHls_CheckStream(url, function(isFmp4, fps) {
                     if (myToken !== token) return;
+
+                    if (fps > PlayHls_MaxFps && !PlayHls_AllowHighFrameRate && error) {
+                        PlayHls_Log('frame rate too high for this TV');
+                        error({
+                            name: PlayHls_HighFrameRateError,
+                            message: PlayHls_HighFrameRateError
+                        });
+                        return;
+                    }
 
                     if (!isFmp4) {
                         start(avplay, url, ok, error);
